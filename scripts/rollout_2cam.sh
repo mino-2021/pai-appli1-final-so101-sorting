@@ -1,13 +1,16 @@
 #!/bin/bash
 # 2台構成（前方＋手首）の仕分けモデルで推論・成功率の計測（1試行 = 1エピソード）
-# 使い方：scripts/rollout_2cam.sh green|white [回数] [チェックポイント]（既定 10回、last）
+# 使い方：scripts/rollout_2cam.sh green|yellow|white [回数] [チェックポイント]（既定 10回、last）
 #   例：scripts/rollout_2cam.sh yellow 3 005000 → act_sort_2cam_v3_trim の 5000 ステップ目のモデル
 #   別のモデルを使うときは MODEL=act_sort_2cam_v2 scripts/rollout_2cam.sh white 3
 # モデルは「実行した場所」の outputs/train/<MODEL> から探す。学習を実行した場所と同じ場所で実行する
 #   v1・v2：~/work/robo/lerobot で学習　v3：このリポジトリ（pai-appli1-final-so101-sorting）で学習
 # 学習中でも実行できる（推論は約20msで、1コマ33msに収まることを確認済み）
 # エピソード後はロボットが初期姿勢に戻るので、リセット中（30秒）にスポンジを次の位置へ置く
-# →キーは使わない（キーリピート等で2回入力されると次のエピソードが0フレームで終わりエラーになる）
+# 実行中は他のウィンドウで n・r・q を打たない（LeRobot のキー入力はどのウィンドウでも拾われ、→・←・Esc と同じ扱いになる。
+#   n で次のエピソードが0フレームで終わるとエラーで止まる）。終了は Esc（Esc 以外で止めると録画が全部失われる）
+# リセット中にスポンジを置けたら → を短く 1 回押すと、待ち時間を切り上げて次の録画を始める（録画中は押さない）
+# 録画の開始でシャッター音、終わりでチャイム（完了音）が鳴る（run_with_status.py。SOUND=0 で鳴らさない）
 # ACT はタスク文を使わないので、色の指定は保存されるデータのラベルとデータセット名にだけ反映される
 source "$(dirname "$0")/env_2cam.sh"
 case "$1" in
