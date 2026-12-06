@@ -18,6 +18,7 @@
 | LeRobot `train.py` の再開（resume）のコメント | チェックポイントから再開する | `wandb_utils.py` は前回の W&B run に `resume="must"` で続けて記録する。チェックポイントより後に記録済みのステップは W&B が受け付けず、そのステップのグラフは学習し直した値に置き換わらない |
 | LeRobot `train.py` の再開（resume）のコメント（学習率） | チェックポイントの設定から再開する（CLI の値は優先） | 学習率の下げ方の予定は保存されず、再開時に `--steps` から作り直される（保存されるのは経過ステップ数だけ）。`--steps` を増やして再開すると、cosine の学習率がほぼ 0 から途中の値（30000→50000 なら最大の約 35%）に戻る |
 | LeRobot `action_queue.py` の警告 | 推論の遅れの見積もりのずれを「警告」として出す | ずれた場合も見積もり値（real_delay）をそのまま使い、動作は止まらない |
+| LeRobot `robots/utils.py` の `ensure_safe_goal_position` | 型の注記は `max_relative_target: float \| dict[str, float]`（Python の約束では float と書けば int も受け付ける） | `isinstance(..., float)` で調べるので、int の `20` は `TypeError`。コマンドで `--robot.max_relative_target=20` と書くと float に変換されるので問題ない。`scripts/scripted_pick.py` では `20.0` を渡している（2026-12-06） |
 
 ## シミュレーション
 
