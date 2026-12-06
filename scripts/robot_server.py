@@ -51,8 +51,13 @@ BOWL_HSV = ((0, 12), (160, 180), 60, 20)  # 赤の色合いの範囲 2 つ、鮮
 BOWL_MIN_AREA = 1500  # お椀とみなす赤のかたまりの大きさ（画素）。アームが上にあると 2 つに分かれるので、合わせて凸包をとる
 BOWL_MARGIN = 20  # 画素（前方画像 640×360）。お椀の中のスポンジは輪郭の 13〜19 画素内側、お椀のそばの台の上は 92 画素外側だった
 CONTAINER_R = 0.11  # お椀が画像で見つからないときだけ使う（放す位置からの距離、m）
-# 手先を動かしてよい範囲（cm、X・Y は肩の回転軸から、Z はつかむ高さから）。お手本でつかんだ位置・入れ物の位置を含む
-LIMIT = {"X": (5.0, 32.0), "Y": (-24.0, 24.0), "Z": (-1.0, 20.0)}
+# 手先を動かしてよい範囲：肩の回転軸からの距離 R（cm）・向き ANG（度、前方が 0、左がプラス）・高さ Z（つかむ高さから cm）。
+# お手本でつかんだ位置は R 8.9〜23.7、向き −68〜+100（左に置いた回は、ロボットの左横 X 0 前後・Y 12〜16）。
+# 向きはお手本の外側に 10 度ずつ、R は入れ物（26cm）の先まで余裕をとる。台の外の木（向き −98 度）は外れる。
+# R の下限 9.8：これより根元に近いと、真上の運ぶ高さ（つかむ高さ＋13cm）に届かない向きがある（10cm ならどの向きも届く）。
+# お手本 40 回のうち、外れるのは 39 回目（R 8.9）だけ。
+# はじめは X 5〜32・Y −24〜24 の四角にしていて、お手本の 11 回分（お椀の左・根元の近く）が外れていた（2026-12-06）
+LIMIT = {"R": (9.8, 32.0), "ANG": (-78.0, 110.0), "Z": (-1.0, 20.0)}
 # つかめたかの判定：閉じた後のグリッパーの値がこれより大きければ、何かをはさんでいる。
 # 実機（2026-12-06）：空で閉じたときは 0.7〜0.9、スポンジをつかんだときは 3.3（閉じる指令が 0 なので、スポンジがつぶれる）。
 # お手本の 18〜36 は人が閉じたときの値で、ここでは使えない（最初に 10 にして、つかんでいても false になった）。
@@ -206,11 +211,21 @@ def pose_at(p, grip, init=None):
     return np.r_[v[:5], grip], err, bool(np.any(lim))
 
 
-def check_range(X, Y, Z):
-    for k, v in zip("XYZ", (X, Y, Z)):
+def out_of_reach(X, Y, Z=0.0):
+    """動かしてよい範囲の外なら理由（文字列）、中なら None"""
+    r, ang = float(np.hypot(X, Y)), float(np.degrees(np.arctan2(Y, X)))
+    for k, v, unit in (("R", r, "cm"), ("ANG", ang, "度"), ("Z", Z, "cm")):
         lo, hi = LIMIT[k]
         if not lo <= v <= hi:
-            raise ValueError(f"{k}={v} cm は動かしてよい範囲 {lo}〜{hi} cm の外")
+            name = {"R": "肩の軸からの距離", "ANG": "向き（前方 0、左がプラス）", "Z": "高さ"}[k]
+            return f"{name} {v:.1f}{unit} は動かしてよい範囲 {lo:g}〜{hi:g}{unit} の外"
+    return None
+
+
+def check_range(X, Y, Z):
+    why = out_of_reach(X, Y, Z)
+    if why:
+        raise ValueError(f"({X}, {Y}, {Z}) は、{why}")
 
 
 def travel(goal, grip):
@@ -317,7 +332,7 @@ def cmd_look():
             xy = planner.pixel_to_xy(uv)
             X, Y, _ = from_model(np.r_[xy, planner.grasp_z])
             # 腕が届く範囲の外は返さない（画像の左端の台の外の木が、黄色として X −2.5 cm に出た。2026-12-06）
-            if not (LIMIT["X"][0] <= X <= LIMIT["X"][1] and LIMIT["Y"][0] <= Y <= LIMIT["Y"][1]):
+            if out_of_reach(X, Y):
                 far += 1
                 continue
             found.append(dict(color=c, X=X, Y=Y, area=area, pixel=[round(float(uv[0])), round(float(uv[1]))],
@@ -330,7 +345,9 @@ def cmd_look():
                 found.remove(y)
                 g["color"] = "green_or_yellow"
                 g["area"] = max(g["area"], y["area"])
-    stamp = datetime.now().strftime("%H%M%S")
+    # ロボットなし（--no-robot）では、試すたびに画像が増えないよう、look_norobot_*.jpg に上書きする
+    # （カメラは本物なので、見つけ方を確かめるのに画像は要る）
+    stamp = datetime.now().strftime("%H%M%S") if robot else "norobot"
     paths = {}
     for k, rgb in frames.items():
         img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
@@ -418,7 +435,9 @@ def cmd_pick(X, Y):
     lift, _, _ = pose_at(goal + [0, 0, CARRY], grip_close, grasp)
     go_to(np.r_[lift[:5], current_pose()[5]], 1.0)
     out |= dict(tip_cm=cmd_state()["tip_cm"])
-    frames = grab_frames()  # 持ち上げた後の手首カメラ：グリッパーの間にスポンジが写っていれば、つかめている
+    # 持ち上げた後の手首カメラ：グリッパーの間にスポンジが写っていれば、つかめている。
+    # ロボットなし（--no-robot）では腕が動かず、意味のない画像になるので撮らない
+    frames = grab_frames() if robot else {}
     if "wrist" in frames:
         path = OUT / f"pick_{datetime.now().strftime('%H%M%S')}_wrist.jpg"
         cv2.imwrite(str(path), cv2.cvtColor(frames["wrist"], cv2.COLOR_RGB2BGR))
