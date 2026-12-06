@@ -41,7 +41,16 @@ from scripted_pick_lib import CARRY, HOVER, HSV, KEYS, Kinematics, Planner, coll
 FPS = 30
 ADDR = ("127.0.0.1", 8765)
 CONTAINER = {"box": "green", "bowl": "yellow"}  # 入れ物の名前 → お手本でその入れ物に入れた色
-CONTAINER_R = 0.11  # 入れ物の上で開く位置からこの距離（m）以内のスポンジは、入れ物の中とみなす
+# 入れ物の中かどうか（look の in_container と、pick で断る範囲）：
+#   お椀：前方画像で赤いお椀を見つけ、その輪郭（凸包）の内側か、外側 BOWL_MARGIN 画素以内なら中とみなす。
+#         はじめは「放す位置から 11cm 以内」にしていたが、お椀の中のスポンジは位置が約 8cm ずれて出るので範囲が広くなり、
+#         台の上でお椀に近い黄 (20.1, 8.4)（放す位置から 9.6cm）も断った（2026-12-06）
+#   箱：放す位置から BOX_R 以内。箱の中のスポンジは 4.0〜6.3cm に出た。お手本でつかんだ位置はどれも 16.9cm 以上離れている
+BOX_R = 0.08
+BOWL_HSV = ((0, 12), (160, 180), 60, 20)  # 赤の色合いの範囲 2 つ、鮮やかさ・明るさの下限（暗い上側も含める）
+BOWL_MIN_AREA = 1500  # お椀とみなす赤のかたまりの大きさ（画素）。アームが上にあると 2 つに分かれるので、合わせて凸包をとる
+BOWL_MARGIN = 20  # 画素（前方画像 640×360）。お椀の中のスポンジは輪郭の 13〜19 画素内側、お椀のそばの台の上は 92 画素外側だった
+CONTAINER_R = 0.11  # お椀が画像で見つからないときだけ使う（放す位置からの距離、m）
 # 手先を動かしてよい範囲（cm、X・Y は肩の回転軸から、Z はつかむ高さから）。お手本でつかんだ位置・入れ物の位置を含む
 LIMIT = {"X": (5.0, 32.0), "Y": (-24.0, 24.0), "Z": (-1.0, 20.0)}
 # つかめたかの判定：閉じた後のグリッパーの値がこれより大きければ、何かをはさんでいる。
@@ -250,7 +259,12 @@ def draw_grid(bgr, found):
                 u, v = px(X, Y)
                 cv2.putText(img, f"{X},{Y}", (u + 3, v - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 3)
                 cv2.putText(img, f"{X},{Y}", (u + 3, v - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
-    # 入れ物の位置は描かない（入れ物のあたりにはお手本がなく、画素 → 台の上の変換がずれて、印が箱の角・お椀の縁に出る）
+    # 入れ物の放す位置は描かない（入れ物のあたりにはお手本がなく、画素 → 台の上の変換がずれて、印が箱の角・お椀の縁に出る）。
+    # 画像で見つけたお椀の輪郭は描く（in_container と pick で断る範囲の判定に使う）
+    if bowl_hull is not None:
+        cv2.polylines(img, [(bowl_hull * S).astype(np.int32)], True, (255, 0, 255), 2)
+        top = bowl_hull[:, 0, :][np.argmax(bowl_hull[:, 0, 1])] * S
+        cv2.putText(img, "bowl", (int(top[0]) - 20, int(top[1]) + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 255), 2)
     for f in found:
         u, v = int(f["pixel"][0] * S), int(f["pixel"][1] * S)
         cv2.circle(img, (u, v), 16, (0, 0, 255), 2)
@@ -260,11 +274,43 @@ def draw_grid(bgr, found):
 
 
 SAME_SPOT = 4.0  # 緑と黄色がこの距離（cm）以内に出たら、同じ 1 個とみなす
+bowl_hull = None  # 最後に look で見つけたお椀の輪郭（前方画像の画素）
+
+
+def find_bowl(bgr):
+    """前方画像（BGR）から赤いお椀の輪郭（凸包、画素）を返す。見つからなければ None"""
+    h = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    (a0, a1), (b0, b1), s_min, v_min = BOWL_HSV
+    hue = h[..., 0]
+    m = ((((hue >= a0) & (hue <= a1)) | ((hue >= b0) & (hue <= b1))) & (h[..., 1] >= s_min) & (h[..., 2] >= v_min))
+    m = cv2.morphologyEx(m.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m)
+    keep = [i for i in range(1, n) if st[i, cv2.CC_STAT_AREA] >= BOWL_MIN_AREA]
+    if not keep:
+        return None
+    pts = np.vstack([np.argwhere(lab == i)[:, ::-1] for i in keep]).astype(np.float32)
+    return cv2.convexHull(pts)
+
+
+def xy_to_pixel(xy):
+    return cv2.perspectiveTransform(np.array([[xy]], np.float32), H_inv)[0, 0]
+
+
+def which_container(xy, uv=None):
+    """台の上の位置 xy（m）・前方画像の画素 uv にあるものが入っている入れ物の名前（なければ None）"""
+    if np.linalg.norm(xy - container_xy["box"]) < BOX_R:
+        return "box"
+    if bowl_hull is None:  # お椀が見つからなかったときは、前の決め方（放す位置からの距離）
+        return "bowl" if np.linalg.norm(xy - container_xy["bowl"]) < CONTAINER_R else None
+    uv = xy_to_pixel(xy) if uv is None else uv
+    return "bowl" if cv2.pointPolygonTest(bowl_hull, (float(uv[0]), float(uv[1])), True) > -BOWL_MARGIN else None
 
 
 def cmd_look():
+    global bowl_hull
     frames = grab_frames()
     bgr = cv2.cvtColor(frames["front"], cv2.COLOR_RGB2BGR)
+    bowl_hull = find_bowl(bgr)
     found, far = [], 0
     for c in HSV:
         for uv, area in find_sponges(bgr, c):
@@ -274,9 +320,8 @@ def cmd_look():
             if not (LIMIT["X"][0] <= X <= LIMIT["X"][1] and LIMIT["Y"][0] <= Y <= LIMIT["Y"][1]):
                 far += 1
                 continue
-            inside = [n for n, p in container_xy.items() if np.linalg.norm(xy - p) < CONTAINER_R]
             found.append(dict(color=c, X=X, Y=Y, area=area, pixel=[round(float(uv[0])), round(float(uv[1]))],
-                              in_container=inside[0] if inside else None))
+                              in_container=which_container(xy, uv)))
     # 緑は、白い箱の中や持ち上げたときに黄色寄り（色合い 47 前後）に写り、黄色の範囲（〜50）にも入る。
     # 同じ場所に緑と黄色が出たら 1 個にまとめ、色は「どちらか不明」として画像で確かめさせる
     for g in [f for f in found if f["color"] == "green"]:
@@ -296,9 +341,13 @@ def cmd_look():
     cont = {n: from_model(np.r_[xy, planner.grasp_z])[:2] for n, xy in container_xy.items()}
     note = ("sponges は色（HSV）で見つけたもの。color が green_or_yellow のものは、色で見分けられなかったので画像で確かめる。"
             "ほかの物の位置は画像の格子から読む。containers は place で放すときの手先の真下で、入れ物の中心ではない。"
-            "入れ物のあたりは位置がずれる（入れ物の中のものは高い位置にあり、お手本もない）ので、in_container のものはつかまない")
+            "入れ物のあたりは位置がずれる（入れ物の中のものは高い位置にあり、お手本もない）ので、in_container のものはつかまない。"
+            "お椀の中の黄色は淡く写り（鮮やかさが低い）、色で見つからないことが多い。入ったかは画像で確かめる。"
+            "紫の線は画像で見つけたお椀の輪郭で、中のスポンジに隠れた部分は欠けることがある（判定は線の外 20 画素まで含める）")
     if far:
         note += f"。腕が届く範囲の外の色のかたまり {far} 個は除いた"
+    if bowl_hull is None:
+        note += "。お椀が画像で見つからなかったので、お椀の中かどうかは放す位置から 11cm 以内で決めた"
     return dict(images=paths, sponges=found, containers=cont, note=note)
 
 
@@ -350,10 +399,14 @@ def cmd_pick(X, Y):
     check_range(X, Y, 0)
     goal = to_model(X, Y, 0)
     # 入れ物の中のものはつかまない。入れ物のあたりにはお手本がなく、中のスポンジは台より高いので、
-    # 画素 → 台の上の位置の変換が大きくずれる（お椀の中の黄色が、放す位置から X で約 8cm 手前に出た。2026-12-06）
-    near = [n for n, p in container_xy.items() if np.linalg.norm(goal[:2] - p) < CONTAINER_R]
+    # 画素 → 台の上の位置の変換が大きくずれる（お椀の中の黄色が、放す位置から X で約 8cm 手前に出た。2026-12-06）。
+    # お椀の輪郭のすぐ外（BOWL_MARGIN 画素以内）も、縁にぶつかるおそれがあるので断る
+    global bowl_hull
+    if bowl_hull is None:
+        bowl_hull = find_bowl(cv2.cvtColor(grab_frames()["front"], cv2.COLOR_RGB2BGR))
+    near = which_container(goal[:2])
     if near:
-        raise ValueError(f"{near[0]} の近く（中）なので、つかまない（入れ物のあたりは位置がずれ、縁にぶつかるおそれがある）")
+        raise ValueError(f"{near} の中か縁のすぐそばなので、つかまない（入れ物のあたりは位置がずれ、縁にぶつかるおそれがある）")
     grasp, err, lim = pose_at(goal, grip_open)
     if err > 0.01 or lim:
         raise ValueError(f"届かない（逆運動学の残り {err * 100:.1f} cm{'、関節の端' if lim else ''}）")
