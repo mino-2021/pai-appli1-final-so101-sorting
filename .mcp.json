@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "so101-robot": {
+      "command": "python3",
+      "args": ["scripts/robot_mcp.py"]
+    }
+  }
+}

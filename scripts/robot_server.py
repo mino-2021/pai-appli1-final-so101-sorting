@@ -1,6 +1,6 @@
 """LLM（Claude Code の Fable など）から SO-101 を動かすためのサーバー。ロボットにつないだまま、命令を 1 つずつ実行する。
 
-LLM は robot_cli.py（Bash）で命令を送る。命令ごとに接続・切断すると、切断のたびにトルクが抜けて腕が落ちるので、
+LLM は robot_cli.py（Bash）か robot_mcp.py（MCP）で命令を送る。命令ごとに接続・切断すると、切断のたびにトルクが抜けて腕が落ちるので、
 つなぎっぱなしのこのサーバーを間に置く。位置の計算（画素 → 台の上の位置、逆運動学）はこちらで行い、
 LLM は「何を・どこへ」の判断だけをする（ABEJA の検証・x.com の gclue_akira さんの例と同じ分担）。
 
@@ -15,7 +15,8 @@ LLM は「何を・どこへ」の判断だけをする（ABEJA の検証・x.co
   pick X Y               (X, Y) のスポンジをつかんで、運ぶ高さまで持ち上げる（上で待つ → 下げる → 閉じる → 確かめる → 上げる）
   place box|bowl         箱・お椀の上へ運ぶ高さのまま回り、下げて放し、上へ戻る
   rest                   開始の姿勢へ戻る
-  quit                   開始の姿勢へ戻ってサーバーを終える
+  record start|stop      録画を始める・止めて保存する（前方・手首を横に並べた MP4）
+  quit                   開始の姿勢へ戻ってサーバーを終える（録画中なら保存する）
 
 使い方は robot_server.sh から（ポート・カメラは env_2cam.sh の値を使う）。
   --no-robot：ロボットにつながず、カメラだけで動かす（動きは計算だけ。終わると動きを .npz に保存し、
@@ -74,8 +75,21 @@ parser.add_argument("--no-robot", action="store_true", help="ロボットにつ�
 parser.add_argument("--slow", type=float, default=1.5, help="動きの時間を何倍にするか（既定 1.5）")
 parser.add_argument("--pan-yellow", type=float, default=-5.0, help="お椀の上で放す pan に足す角度（scripted_pick.py と同じ、既定 −5）")
 parser.add_argument("--pan-green", type=float, default=0.0, help="箱の上で放す pan に足す角度（既定 0）")
-parser.add_argument("--no-record", action="store_true", help="録画しない（既定では、起動から終わるまで前方・手首を録画する）")
+parser.add_argument("--record", action="store_true",
+                    help="起動したらすぐ録画を始める（既定では録画せず、record start／record stop の命令で始めて止める）")
 args = parser.parse_args()
+
+# ポートは、モデルの読み込みやロボットへの接続より先に取る。
+# 前はロボットにつないでから取っていたので、起動中（ポートがまだない）に robot_mcp.py が「動いていない」とみて
+# 2 つ目を起動し、2 つが同じシリアルポートに書いてモーターとの通信が壊れた（id 6 の Lock の書き込みに失敗。2026-12-07）。
+# 先に取れば、2 つ目はロボットに触れずにここで終わり、起動中に来た命令は準備ができるまで待たされる
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    srv.bind(ADDR)
+except OSError:
+    sys.exit(f"ポート {ADDR[1]} はもう使われている（サーバーがすでに動いているか、起動中）")
+srv.listen(5)
 
 kin = Kinematics(load_model().compile())
 demos, grip_open, grip_close = collect_demos(kin)
@@ -141,12 +155,32 @@ class Recorder(threading.Thread):
 
 
 recorder = None
-if not args.no_record:
-    OUT.mkdir(parents=True, exist_ok=True)
-    video = OUT / f"video_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
-    recorder = Recorder(robot.cameras if robot else cameras, video)
-    recorder.start()
-    print(f"録画中：{video}")
+
+
+def cmd_record(how):
+    """録画を始める・止める。はじめは起動から終わるまでしか録れず、止めるにはサーバーを終える必要があった（2026-12-07）"""
+    global recorder
+    if how == "start":
+        if recorder:
+            raise ValueError(f"もう録画中（{recorder.path}）。先に record stop")
+        OUT.mkdir(parents=True, exist_ok=True)
+        recorder = Recorder(robot.cameras if robot else cameras, OUT / f"video_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4")
+        recorder.start()
+        print(f"録画中：{recorder.path}")
+        return dict(recording=str(recorder.path.resolve()))
+    if how == "stop":
+        if not recorder:
+            raise ValueError("録画していない")
+        recorder.stop_event.set()
+        recorder.join(timeout=10)
+        path, recorder = recorder.path, None
+        print(f"録画を保存：{path}")
+        return dict(saved=str(path.resolve()))
+    raise ValueError("record は start か stop")
+
+
+if args.record:
+    cmd_record("start")
 
 # --- 動かす ---------------------------------------------------------------
 virtual = np.r_[planner.rest[:5], grip_close]  # ロボットなしのときの「今の姿勢」
@@ -356,16 +390,14 @@ def cmd_look():
         paths[k] = str((OUT / f"look_{stamp}_{k}.jpg").resolve())
         cv2.imwrite(paths[k], img)
     cont = {n: from_model(np.r_[xy, planner.grasp_z])[:2] for n, xy in container_xy.items()}
-    note = ("sponges は色（HSV）で見つけたもの。color が green_or_yellow のものは、色で見分けられなかったので画像で確かめる。"
-            "ほかの物の位置は画像の格子から読む。containers は place で放すときの手先の真下で、入れ物の中心ではない。"
-            "入れ物のあたりは位置がずれる（入れ物の中のものは高い位置にあり、お手本もない）ので、in_container のものはつかまない。"
-            "お椀の中の黄色は淡く写り（鮮やかさが低い）、色で見つからないことが多い。入ったかは画像で確かめる。"
-            "紫の線は画像で見つけたお椀の輪郭で、中のスポンジに隠れた部分は欠けることがある（判定は線の外 20 画素まで含める）")
+    # 毎回同じ説明は返さない（look のたびに同じ文が LLM に渡るので）。MCP のツールの説明と、指示文（docs/llm_robot.md）に書く。
+    # ここでは、その回だけのことを返す
+    notes = []
     if far:
-        note += f"。腕が届く範囲の外の色のかたまり {far} 個は除いた"
+        notes.append(f"腕が届く範囲の外の色のかたまり {far} 個は除いた")
     if bowl_hull is None:
-        note += "。お椀が画像で見つからなかったので、お椀の中かどうかは放す位置から 11cm 以内で決めた"
-    return dict(images=paths, sponges=found, containers=cont, note=note)
+        notes.append("お椀が画像で見つからなかったので、お椀の中かどうかは放す位置から 11cm 以内で決めた")
+    return dict(images=paths, sponges=found, containers=cont) | (dict(note="。".join(notes)) if notes else {})
 
 
 def cmd_state():
@@ -472,7 +504,7 @@ def cmd_rest():
 
 
 COMMANDS = dict(look=cmd_look, state=cmd_state, move_to=cmd_move_to, grip=cmd_grip, pick=cmd_pick, place=cmd_place,
-                rest=cmd_rest)
+                rest=cmd_rest, record=cmd_record)
 
 
 def save_log():
@@ -485,10 +517,6 @@ def save_log():
 
 
 OUT.mkdir(parents=True, exist_ok=True)
-srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(ADDR)
-srv.listen(1)
 try:
     if robot:
         print("開始の姿勢へ 3 秒かけて動かす")
@@ -498,7 +526,10 @@ try:
     while True:
         conn, _ = srv.accept()
         with conn:
-            req = json.loads(conn.makefile().readline())
+            line = conn.makefile().readline()
+            if not line.strip():  # つないですぐ切っただけ（robot_mcp.py の起動待ちの確認など）。前は json.loads で落ちた
+                continue
+            req = json.loads(line)
             cmd, cargs = req.get("cmd"), req.get("args", [])
             print(f"> {cmd} {' '.join(map(str, cargs))}", flush=True)
             status = f"{cmd} {' '.join(map(str, cargs))}"
@@ -531,9 +562,7 @@ finally:
     srv.close()
     save_log()
     if recorder:
-        recorder.stop_event.set()
-        recorder.join(timeout=5)
-        print(f"録画を保存：{recorder.path}")
+        cmd_record("stop")
     if robot:
         robot.disconnect()
     for c in cameras.values():

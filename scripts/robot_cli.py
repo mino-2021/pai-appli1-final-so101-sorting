@@ -8,7 +8,8 @@ LeRobot を読み込まないので、venv なしの python3 でも動く。
   python3 scripts/robot_cli.py pick X Y          (X, Y) のスポンジをつかんで持ち上げる
   python3 scripts/robot_cli.py place box|bowl    箱・お椀の上で放す
   python3 scripts/robot_cli.py rest              開始の姿勢へ
-  python3 scripts/robot_cli.py quit              開始の姿勢へ戻って、サーバーを終える
+  python3 scripts/robot_cli.py record start|stop 録画を始める・止めて保存する
+  python3 scripts/robot_cli.py quit              開始の姿勢へ戻って、サーバーを終える（録画中なら保存する）
 
 座標（cm）：X＝ロボットの前方（肩の回転軸から）、Y＝ロボットから見て左がプラス、Z＝つかむ高さから上
 """
