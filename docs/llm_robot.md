@@ -17,6 +17,7 @@ API キーはいりません。Claude Code に Bash でコマンドを打たせ�
 | `scripts/robot_server.sh` / `robot_server.py` | ロボットとカメラにつないだまま、命令を 1 つずつ実行する。命令ごとに接続・切断すると、切断のたびにトルクが抜けて腕が落ちるため |
 | `scripts/robot_cli.py` | 命令を 1 つ送って結果（JSON）を表示する。LLM はこれを Bash で呼ぶ |
 | `scripts/robot_mcp.py` / `.mcp.json` | 同じ命令を MCP のツールとして渡す。サーバーが動いていなければ自動で起動する。`look` と `pick` の画像は、パスではなく画像そのものを返す。標準ライブラリだけで書いた |
+| `scripts/robot_mcp_sdk.py` | `robot_mcp.py` と同じ MCP サーバーを、公式の `mcp` ライブラリ（2.x）で書いたもの。ツールの説明・自動起動・送信は `robot_mcp.py` と共通（`scripts/robot_mcp_common.py`。説明を直すときはここだけ直す）。LeRobot の venv の python で動かす（`mcp` 2.3.0 を入れた、2026-12-07。LeRobot のフォルダで `uv sync` すると消えるので入れ直す） |
 
 座標の単位は cm です。
 - X：ロボットの前方。肩の回転軸から測る。
@@ -76,6 +77,7 @@ API キーはいりません。Claude Code に Bash でコマンドを打たせ�
 
 実機で「緑 → 箱」を 1 回試し、成功しました（Claude Code の Fable 5.2、2026-12-06）。
 - Claude Code：このフォルダで起動すると `.mcp.json` を読み、`so101-robot` を使うか聞かれるので許可します。`/mcp` で「connected」と出れば使えます。ツールは `mcp__so101-robot__look` などの名前になります。
+- ライブラリ版（`robot_mcp_sdk.py`）を使うときは、`.mcp.json` の `"command"` を `~/work/robo/lerobot/.venv/bin/python` の絶対パスに、`"args"` を `["scripts/robot_mcp_sdk.py"]` に変えます。どちらも同じツールを出すので、両方を同時に登録しないでください。
 - Claude Desktop：設定の `claude_desktop_config.json` の `mcpServers` に、`"so101-robot": {"command": "python3", "args": ["<このフォルダの絶対パス>/scripts/robot_mcp.py"]}` を加えます。
 - MCP では、頼まれた作業ごとに録画を始めて止めるよう、MCP サーバーの説明（`robot_mcp.py` の `INSTRUCTIONS`）にも書いてあります。
 - 指示文は下と同じでかまいません。「python3 scripts/robot_cli.py で」を「so101-robot のツールで」に、「Read で見て」を「返ってきた画像を見て」に読みかえます。
